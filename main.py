@@ -254,5 +254,185 @@ def _size_within_budget(budget, cash, cap, min_amount):
     return amount if amount >= min_amount else 0
 
 
+# --- Curve and position analytics (handwritten dec18) ----------------------
+# Pure helpers for offline review of paper runs: bonding-curve price
+# impact, reserve health, and exit-distance checks. Nothing here is
+# called by main(), so replay output is unchanged; they exist so a
+# post-run report can explain why a curve looked attractive or risky
+# without re-deriving the arithmetic inline in a notebook.
+def _curve_price_bps_move(virt_quote, virt_token, quote_in):
+    """Estimated price move in bps from buying quote_in on a curve.
+
+    Uses the constant-product approximation: the virtual reserves move
+    to (q + quote_in, k / (q + quote_in)), so the new marginal price
+    is (q + quote_in) ** 2 / k. Returns None for degenerate reserves
+    instead of raising, which keeps batch reporting code simple.
+    """
+    if virt_quote <= 0 or virt_token <= 0 or quote_in <= 0:
+        return None
+    k = virt_quote * virt_token
+    new_quote = virt_quote + quote_in
+    old_price = virt_quote / virt_token
+    new_price = new_quote * new_quote / k
+    if old_price <= 0:
+        return None
+    return int((new_price / old_price - 1.0) * 10000)
+
+
+def _tokens_out_estimate(virt_quote, virt_token, quote_in, fee_bps=100):
+    """Tokens received for quote_in after a fee, constant-product style."""
+    if virt_quote <= 0 or virt_token <= 0 or quote_in <= 0:
+        return 0
+    effective = quote_in * (10000 - max(0, min(fee_bps, 9999))) // 10000
+    if effective <= 0:
+        return 0
+    k = virt_quote * virt_token
+    remaining = k // (virt_quote + effective)
+    return max(0, virt_token - remaining)
+
+
+def _quote_out_estimate(virt_quote, virt_token, tokens_in, fee_bps=100):
+    """Quote received for selling tokens_in back into the curve."""
+    if virt_quote <= 0 or virt_token <= 0 or tokens_in <= 0:
+        return 0
+    k = virt_quote * virt_token
+    remaining_quote = k // (virt_token + tokens_in)
+    gross = max(0, virt_quote - remaining_quote)
+    return gross * (10000 - max(0, min(fee_bps, 9999))) // 10000
+
+
+def _reserve_health(real_quote, virt_quote):
+    """Classify reserve depth: 'thin', 'ok', or 'deep' for reporting."""
+    if real_quote <= 0 or virt_quote <= 0:
+        return "thin"
+    ratio_bps = real_quote * 10000 // virt_quote
+    if ratio_bps < 500:
+        return "thin"
+    if ratio_bps < 2500:
+        return "ok"
+    return "deep"
+
+
+def _flow_imbalance_bps(buys, sells):
+    """Buy share of trade count in bps; 5000 means perfectly balanced."""
+    total = buys + sells
+    if total <= 0:
+        return 5000
+    return buys * 10000 // total
+
+
+def _exit_distances_bps(entry_price, price, peak_price):
+    """Distances to hard stop / take-profit / trailing stop, in bps.
+
+    Positive means room remains before that exit triggers. A missing
+    peak simply reports the trailing distance as None.
+    """
+    if entry_price <= 0 or price <= 0:
+        return {"hard_stop": None, "take_profit": None, "trailing": None}
+    ratio = price / entry_price
+    trailing = None
+    if peak_price > 0:
+        trailing = int((price / (peak_price * TRAIL_STOP) - 1.0) * 10000)
+    return {
+        "hard_stop": int((ratio / HARD_STOP - 1.0) * 10000),
+        "take_profit": int((TAKE_PROFIT / ratio - 1.0) * 10000),
+        "trailing": trailing,
+    }
+
+
+# --- Portfolio risk summary (handwritten dec18, second pass) ---------------
+# Aggregates for reviewing a whole paper session at a glance. All
+# functions take plain numbers / dicts, never mutate their inputs,
+# and tolerate empty collections so a zero-trade run still reports.
+class _RiskSnapshot:
+    """Immutable-ish summary of open paper exposure at one slot."""
+
+    __slots__ = ("slot", "open_positions", "cost_lamports",
+                 "value_lamports", "worst_ratio_bps")
+
+    def __init__(self, slot, open_positions, cost_lamports,
+                 value_lamports, worst_ratio_bps):
+        self.slot = slot
+        self.open_positions = open_positions
+        self.cost_lamports = cost_lamports
+        self.value_lamports = value_lamports
+        self.worst_ratio_bps = worst_ratio_bps
+
+    @property
+    def pnl_bps(self):
+        if self.cost_lamports <= 0:
+            return 0
+        return (self.value_lamports - self.cost_lamports) * 10000 // self.cost_lamports
+
+    def as_dict(self):
+        return {
+            "slot": self.slot,
+            "open_positions": self.open_positions,
+            "cost_lamports": self.cost_lamports,
+            "value_lamports": self.value_lamports,
+            "pnl_bps": self.pnl_bps,
+            "worst_ratio_bps": self.worst_ratio_bps,
+        }
+
+
+def _snapshot_exposure(slot, positions, prices):
+    """Build a _RiskSnapshot from position dicts and a price map.
+
+    positions maps mint -> {"token_amount":..., "cost_lamports":...};
+    prices maps mint -> current curve price (quote per token). Mints
+    without a usable price are valued at cost so they neither flatter
+    nor sink the summary.
+    """
+    total_cost = 0
+    total_value = 0
+    worst = None
+    for mint in sorted(positions):
+        pos = positions[mint]
+        tokens = int(pos.get("token_amount", 0))
+        cost = int(pos.get("cost_lamports", 0))
+        if tokens <= 0 or cost <= 0:
+            continue
+        total_cost += cost
+        price = prices.get(mint, 0.0)
+        value = int(tokens * price) if price > 0 else cost
+        total_value += value
+        ratio_bps = value * 10000 // cost
+        if worst is None or ratio_bps < worst:
+            worst = ratio_bps
+    return _RiskSnapshot(slot, len(positions), total_cost, total_value,
+                         worst if worst is not None else 10000)
+
+
+def _kelly_fraction_bps(win_rate_bps, avg_win_bps, avg_loss_bps, cap_bps=2000):
+    """Capped half-Kelly sizing hint in bps of cash, floored at zero.
+
+    Deliberately conservative: half-Kelly with a hard cap, because
+    paper-run win rates on fresh curves are noisy estimates. Returns
+    0 whenever the edge is non-positive or inputs are degenerate.
+    """
+    if avg_win_bps <= 0 or avg_loss_bps <= 0:
+        return 0
+    p = max(0, min(win_rate_bps, 10000)) / 10000.0
+    b = avg_win_bps / avg_loss_bps
+    edge = p - (1.0 - p) / b
+    if edge <= 0:
+        return 0
+    return min(cap_bps, int(edge * 5000))
+
+
+def _stale_curve(curve_last_slot, current_slot, max_age_slots=3000):
+    """True when a curve has not printed for max_age_slots slots."""
+    if curve_last_slot <= 0 or current_slot < curve_last_slot:
+        return False
+    return current_slot - curve_last_slot > max_age_slots
+
+
+def _diversity_ok(traded_mints, target=20):
+    """Progress check for the at-least-20-distinct-coins requirement."""
+    tried = len(set(traded_mints))
+    return {"tried": tried, "target": target, "met": tried >= target,
+            "remaining": max(0, target - tried)}
+
+
 if __name__ == "__main__":
     main()
