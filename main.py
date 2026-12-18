@@ -220,5 +220,39 @@ def main():
         out.flush()
 
 
+# --- Risk helpers (pure, unused by the trading loop) -----------------------
+# Kept side-effect free so paper-trading output stays byte-identical.
+def _drawdown_bps(peak, current):
+    """Peak-to-current drawdown in basis points; 0 when peak is unknown."""
+    if peak <= 0 or current >= peak:
+        return 0
+    return (peak - current) * 10000 // peak
+
+
+def _position_risk_score(entry_price, price, age_slots, liquidity):
+    """Score 0..100 for a paper position: loss, staleness and thin books."""
+    if entry_price <= 0 or price <= 0:
+        return 100
+    loss_bps = max(0, (entry_price - price) * 10000 // entry_price)
+    score = min(60, loss_bps // 50)
+    score += min(20, max(0, age_slots) // 30)
+    if liquidity <= 0:
+        score += 20
+    elif liquidity < 1_000_000_000:
+        score += 10
+    return min(100, score)
+
+
+def _should_trim(score, drawdown_bps, hard_stop_bps=2500):
+    """Conservative trim rule combining the score and a hard stop."""
+    return score >= 70 or drawdown_bps >= hard_stop_bps
+
+
+def _size_within_budget(budget, cash, cap, min_amount):
+    """Clamp a buy size to budget/cash/cap; 0 when below the minimum."""
+    amount = min(budget, cash, cap)
+    return amount if amount >= min_amount else 0
+
+
 if __name__ == "__main__":
     main()
